@@ -1003,7 +1003,7 @@ unsafe extern "system" fn window_proc(
                     {
                         message_box(
                             hwnd,
-                            "此模式会允许 SHA-1 密钥交换、SHA-1 MAC、AES-CBC 和 3DES，仅应对无法升级的旧服务器启用。\n\n请确认服务器地址和主机密钥指纹可信。",
+                            "此模式会允许 SHA-1 密钥交换、SHA-1 MAC 和 AES-CBC，仅应对无法升级的旧服务器启用。\n\n请确认服务器地址和主机密钥指纹可信。",
                             "旧SSH兼容模式警告",
                             MB_OK | MB_ICONWARNING,
                         );

@@ -28,7 +28,6 @@ encoding_rs = "0.8.44"
 russh = { version = "0.66.1", optional = true, default-features = false, features = [
     "ring",
     "flate2",
-    "cipher-3des",
     "cipher-aes-cbc",
     "cipher-aes-ctr",
     "cipher-aes-gcm",

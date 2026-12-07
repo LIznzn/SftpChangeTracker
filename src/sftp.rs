@@ -85,7 +85,6 @@ async fn connect(config: &ConnectionConfig, prompt: HostKeyPrompt) -> Result<Con
             russh::cipher::AES_256_CBC,
             russh::cipher::AES_192_CBC,
             russh::cipher::AES_128_CBC,
-            russh::cipher::TRIPLE_DES_CBC,
         ]);
         preferred.cipher = Cow::Owned(cipher);
 
