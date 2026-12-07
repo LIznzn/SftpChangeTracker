@@ -86,6 +86,7 @@ const ID_FILTER: i32 = 114;
 const ID_SEARCH: i32 = 115;
 const ID_DOWNLOAD: i32 = 116;
 const ID_LIST: i32 = 117;
+const ID_LEGACY_SSH: i32 = 118;
 const ID_CONTEXT_DOWNLOAD: usize = 9000;
 const ID_CONTEXT_DOWNLOAD_I32: i32 = 9000;
 
@@ -125,6 +126,7 @@ struct AppState {
     remote_root: HWND,
     encoding: HWND,
     ignore_key: HWND,
+    legacy_ssh: HWND,
     save_button: HWND,
     test_button: HWND,
     baseline: HWND,
@@ -304,6 +306,18 @@ impl AppState {
             24,
             ID_IGNORE_KEY,
         )?;
+        let legacy_ssh = create_control(
+            hwnd,
+            w!("BUTTON"),
+            "兼容旧SSH弱算法（有安全风险）",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            WINDOW_EX_STYLE::default(),
+            860,
+            45,
+            300,
+            24,
+            ID_LEGACY_SSH,
+        )?;
         let save_button = button(ID_SAVE, "保存配置", 866, 10, 88)?;
         let test_button = button(ID_TEST, "测试连接", 962, 10, 88)?;
 
@@ -392,6 +406,7 @@ impl AppState {
             remote_root,
             encoding,
             ignore_key,
+            legacy_ssh,
             save_button,
             test_button,
             baseline,
@@ -423,6 +438,7 @@ impl AppState {
             remote_root,
             encoding,
             ignore_key,
+            legacy_ssh,
             save_button,
             test_button,
             baseline,
@@ -474,6 +490,16 @@ impl AppState {
             })),
             None,
         );
+        SendMessageW(
+            self.legacy_ssh,
+            BM_SETCHECK,
+            Some(WPARAM(if cfg.allow_legacy_ssh {
+                BST_CHECKED.0 as usize
+            } else {
+                BST_UNCHECKED.0 as usize
+            })),
+            None,
+        );
     }
 
     unsafe fn read_config_from_controls(&self) -> Result<ConnectionConfig> {
@@ -490,6 +516,8 @@ impl AppState {
                 RemoteEncoding::Utf8
             },
             ignore_host_key: SendMessageW(self.ignore_key, BM_GETCHECK, None, None).0 as u32
+                == BST_CHECKED.0,
+            allow_legacy_ssh: SendMessageW(self.legacy_ssh, BM_GETCHECK, None, None).0 as u32
                 == BST_CHECKED.0,
         };
         cfg.validate()?;
@@ -969,6 +997,19 @@ unsafe extern "system" fn window_proc(
                 }
                 (ID_DOWNLOAD, n) if n == BN_CLICKED => state.start_download(),
                 (ID_DELETE_HISTORY, n) if n == BN_CLICKED => state.delete_selected_history(),
+                (ID_LEGACY_SSH, n) if n == BN_CLICKED => {
+                    if SendMessageW(state.legacy_ssh, BM_GETCHECK, None, None).0 as u32
+                        == BST_CHECKED.0
+                    {
+                        message_box(
+                            hwnd,
+                            "此模式会允许 SHA-1 密钥交换、SHA-1 MAC、AES-CBC 和 3DES，仅应对无法升级的旧服务器启用。\n\n请确认服务器地址和主机密钥指纹可信。",
+                            "旧SSH兼容模式警告",
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    }
+                    Ok(())
+                }
                 (ID_FILTER, _) => {
                     state.refresh_list();
                     Ok(())
@@ -1279,7 +1320,11 @@ fn format_error_chain(error: &anyhow::Error) -> String {
 
 fn diagnostic_hint(details: &str) -> &'static str {
     let lower = details.to_lowercase();
-    if lower.contains("timed out") || details.contains("超时") {
+    if lower.contains("no common kex") || lower.contains("key exchange method") {
+        "服务器只支持旧密钥交换算法时，可勾选“兼容旧SSH弱算法”；该模式存在安全风险，应优先升级服务器。"
+    } else if lower.contains("no common cipher") || lower.contains("no common mac") {
+        "服务器只支持旧加密或校验算法时，可勾选“兼容旧SSH弱算法”；该模式存在安全风险。"
+    } else if lower.contains("timed out") || details.contains("超时") {
         "检查服务器是否在线、防火墙是否放行该端口，以及公网/内网地址是否可达。"
     } else if lower.contains("connection refused") || details.contains("连接被拒绝") {
         "目标主机可达，但该端口没有SSH服务监听；检查端口号和服务器SSH服务。"

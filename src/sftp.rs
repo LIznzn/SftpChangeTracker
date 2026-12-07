@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -73,7 +74,27 @@ struct Connection {
 
 async fn connect(config: &ConnectionConfig, prompt: HostKeyPrompt) -> Result<Connection> {
     config.validate()?;
+    let mut preferred = russh::Preferred::default();
+    if config.allow_legacy_ssh {
+        let mut kex = preferred.kex.to_vec();
+        kex.extend([russh::kex::DH_G14_SHA1, russh::kex::DH_G1_SHA1]);
+        preferred.kex = Cow::Owned(kex);
+
+        let mut cipher = preferred.cipher.to_vec();
+        cipher.extend([
+            russh::cipher::AES_256_CBC,
+            russh::cipher::AES_192_CBC,
+            russh::cipher::AES_128_CBC,
+            russh::cipher::TRIPLE_DES_CBC,
+        ]);
+        preferred.cipher = Cow::Owned(cipher);
+
+        let mut mac = preferred.mac.to_vec();
+        mac.extend([russh::mac::HMAC_SHA1_ETM, russh::mac::HMAC_SHA1]);
+        preferred.mac = Cow::Owned(mac);
+    }
     let ssh_config = client::Config {
+        preferred,
         inactivity_timeout: Some(Duration::from_secs(30)),
         keepalive_interval: Some(Duration::from_secs(15)),
         keepalive_max: 3,

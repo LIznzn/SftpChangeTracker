@@ -25,6 +25,8 @@ pub struct ConnectionConfig {
     pub remote_root: String,
     pub encoding: RemoteEncoding,
     pub ignore_host_key: bool,
+    #[serde(default)]
+    pub allow_legacy_ssh: bool,
 }
 
 impl Default for ConnectionConfig {
@@ -37,6 +39,7 @@ impl Default for ConnectionConfig {
             remote_root: "/".to_owned(),
             encoding: RemoteEncoding::Utf8,
             ignore_host_key: false,
+            allow_legacy_ssh: false,
         }
     }
 }
@@ -115,5 +118,20 @@ mod tests {
             a.compatibility_key().unwrap(),
             b.compatibility_key().unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_ssh_defaults_to_disabled_for_old_configs() {
+        let text = r#"
+host = "example.com"
+port = 22
+username = "user"
+password = "pass"
+remote_root = "/"
+encoding = "utf8"
+ignore_host_key = false
+"#;
+        let config: ConnectionConfig = toml::from_str(text).unwrap();
+        assert!(!config.allow_legacy_ssh);
     }
 }
