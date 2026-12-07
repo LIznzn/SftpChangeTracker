@@ -1,0 +1,398 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use russh::{client, keys::HashAlg};
+use russh_sftp::{client::SftpSession, protocol::SftpString};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    config::ConnectionConfig,
+    path_encoding::{join_remote, relative_path},
+    snapshot::{FileEntry, ScanError, Snapshot, SnapshotCompleteness},
+};
+
+#[derive(Debug, Clone)]
+pub struct HostKeyInfo {
+    pub algorithm: String,
+    pub fingerprint_sha256: String,
+}
+
+pub type HostKeyPrompt = Arc<dyn Fn(HostKeyInfo) -> bool + Send + Sync>;
+pub type ProgressCallback = Arc<dyn Fn(TransferProgress) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub enum TransferProgress {
+    Scanning {
+        directories: usize,
+        files: usize,
+        current_path: String,
+    },
+    Downloading {
+        index: usize,
+        total: usize,
+        current_path: String,
+        bytes: u64,
+    },
+}
+
+#[derive(Clone)]
+struct ClientHandler {
+    accept_all: bool,
+    prompt: HostKeyPrompt,
+}
+
+impl client::Handler for ClientHandler {
+    type Error = anyhow::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        if self.accept_all {
+            return Ok(true);
+        }
+        let key = server_public_key.public_key();
+        let info = HostKeyInfo {
+            algorithm: key.algorithm().to_string(),
+            fingerprint_sha256: key.fingerprint(HashAlg::Sha256).to_string(),
+        };
+        Ok((self.prompt)(info))
+    }
+}
+
+struct Connection {
+    _ssh: client::Handle<ClientHandler>,
+    sftp: SftpSession,
+}
+
+async fn connect(config: &ConnectionConfig, prompt: HostKeyPrompt) -> Result<Connection> {
+    config.validate()?;
+    let ssh_config = client::Config {
+        inactivity_timeout: Some(Duration::from_secs(30)),
+        keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 3,
+        ..Default::default()
+    };
+
+    let handler = ClientHandler {
+        accept_all: config.ignore_host_key,
+        prompt,
+    };
+    let mut ssh = client::connect(
+        Arc::new(ssh_config),
+        (config.host.trim(), config.port),
+        handler,
+    )
+    .await
+    .with_context(|| format!("无法连接到 {}:{}", config.host.trim(), config.port))?;
+
+    let auth = ssh
+        .authenticate_password(config.username.clone(), config.password.clone())
+        .await
+        .context("密码认证失败")?;
+    if !auth.success() {
+        bail!("服务器拒绝了用户名或密码");
+    }
+
+    let channel = ssh
+        .channel_open_session()
+        .await
+        .context("无法打开SSH会话")?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .context("服务器拒绝SFTP子系统")?;
+    let sftp = SftpSession::new(channel.into_stream())
+        .await
+        .context("无法初始化SFTP会话")?;
+    sftp.set_timeout(30);
+    Ok(Connection { _ssh: ssh, sftp })
+}
+
+pub async fn test_connection(config: &ConnectionConfig, prompt: HostKeyPrompt) -> Result<()> {
+    let connection = connect(config, prompt).await?;
+    let root = config.encoding.encode(&config.remote_root)?;
+    let metadata = connection
+        .sftp
+        .metadata(SftpString::from(root))
+        .await
+        .context("无法读取远程目录")?;
+    anyhow::ensure!(metadata.is_dir(), "配置的远程路径不是目录");
+    connection.sftp.close().await.ok();
+    Ok(())
+}
+
+pub async fn scan(
+    config: &ConnectionConfig,
+    baseline_scan_id: Option<String>,
+    prompt: HostKeyPrompt,
+    cancel: CancellationToken,
+    progress: ProgressCallback,
+) -> Result<Snapshot> {
+    let started = Utc::now();
+    let mut meta = Snapshot::new_meta(config, started, baseline_scan_id)?;
+    let root = meta.remote_root_raw.clone();
+    let connection = connect(config, prompt).await?;
+    let mut stack = vec![root.clone()];
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    let mut directories = 0usize;
+    let mut skipped_symlinks = 0usize;
+
+    while let Some(directory) = stack.pop() {
+        if cancel.is_cancelled() {
+            bail!("扫描已取消");
+        }
+        directories += 1;
+        let (current_display, _) = config.encoding.decode(&directory);
+        progress(TransferProgress::Scanning {
+            directories,
+            files: files.len(),
+            current_path: current_display.clone(),
+        });
+
+        match connection
+            .sftp
+            .read_dir(SftpString::from(directory.clone()))
+            .await
+        {
+            Ok(entries) => {
+                for entry in entries {
+                    if cancel.is_cancelled() {
+                        bail!("扫描已取消");
+                    }
+                    let name = entry.file_name().into_bytes();
+                    let full = join_remote(&directory, &name);
+                    let file_type = entry.file_type();
+                    if file_type.is_dir() {
+                        stack.push(full);
+                    } else if file_type.is_file() {
+                        let relative = relative_path(&root, &full);
+                        let (display, display_decode_error) = config.encoding.decode(&relative);
+                        let metadata = entry.metadata();
+                        files.push(FileEntry {
+                            relative_path_display: display,
+                            relative_path_raw: relative,
+                            size: metadata.size,
+                            modified_unix: metadata.mtime,
+                            display_decode_error,
+                        });
+                    } else if file_type.is_symlink() {
+                        skipped_symlinks += 1;
+                    }
+                }
+            }
+            Err(error) => {
+                let relative = relative_path(&root, &directory);
+                let (display, _) = config.encoding.decode(&relative);
+                errors.push(ScanError {
+                    path_display: if display.is_empty() {
+                        config.remote_root.clone()
+                    } else {
+                        display
+                    },
+                    path_raw: relative,
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+
+    files.sort_by(|a, b| a.relative_path_raw.cmp(&b.relative_path_raw));
+    meta.finished_at_utc = Utc::now();
+    meta.completeness = if errors.is_empty() {
+        SnapshotCompleteness::Complete
+    } else {
+        SnapshotCompleteness::Incomplete
+    };
+    connection.sftp.close().await.ok();
+    Ok(Snapshot {
+        meta,
+        files,
+        errors,
+        skipped_symlinks,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadRequest {
+    pub relative_path_raw: Vec<u8>,
+    pub display_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadFailure {
+    pub display_path: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadResult {
+    pub destination: PathBuf,
+    pub succeeded: usize,
+    pub failures: Vec<DownloadFailure>,
+}
+
+pub async fn download(
+    config: &ConnectionConfig,
+    requests: Vec<DownloadRequest>,
+    destination_root: &Path,
+    prompt: HostKeyPrompt,
+    cancel: CancellationToken,
+    progress: ProgressCallback,
+) -> Result<DownloadResult> {
+    anyhow::ensure!(!requests.is_empty(), "没有选择可下载文件");
+    let destination = create_download_dir(destination_root).await?;
+    let connection = connect(config, prompt).await?;
+    let root = config.encoding.encode(&config.remote_root)?;
+    let total = requests.len();
+    let mut succeeded = 0usize;
+    let mut failures = Vec::new();
+
+    for (index, request) in requests.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let remote = join_remote(&root, &request.relative_path_raw);
+        let local_relative = safe_local_relative(&request.relative_path_raw, config.encoding);
+        let local = destination.join(local_relative);
+        let partial = local.with_extension(format!(
+            "{}part",
+            local
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(|value| format!("{value}."))
+                .unwrap_or_default()
+        ));
+        let result: Result<()> = async {
+            if let Some(parent) = local.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let mut remote_file = connection.sftp.open(SftpString::from(remote)).await?;
+            let mut local_file = tokio::fs::File::create(&partial).await?;
+            let mut buffer = vec![0u8; 128 * 1024];
+            let mut bytes = 0u64;
+            loop {
+                if cancel.is_cancelled() {
+                    bail!("下载已取消");
+                }
+                let count = remote_file.read(&mut buffer).await?;
+                if count == 0 {
+                    break;
+                }
+                local_file.write_all(&buffer[..count]).await?;
+                bytes += count as u64;
+                progress(TransferProgress::Downloading {
+                    index: index + 1,
+                    total,
+                    current_path: request.display_path.clone(),
+                    bytes,
+                });
+            }
+            local_file.flush().await?;
+            remote_file.close().await?;
+            tokio::fs::rename(&partial, &local).await?;
+            Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => succeeded += 1,
+            Err(error) => {
+                tokio::fs::remove_file(&partial).await.ok();
+                failures.push(DownloadFailure {
+                    display_path: request.display_path,
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+    connection.sftp.close().await.ok();
+    Ok(DownloadResult {
+        destination,
+        succeeded,
+        failures,
+    })
+}
+
+async fn create_download_dir(root: &Path) -> Result<PathBuf> {
+    tokio::fs::create_dir_all(root).await?;
+    let base = Utc::now().format("%Y%m%d_%H%M%S_%3f").to_string();
+    for suffix in 0..1000 {
+        let name = if suffix == 0 {
+            base.clone()
+        } else {
+            format!("{base}_{suffix}")
+        };
+        let path = root.join(name);
+        match tokio::fs::create_dir(&path).await {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    bail!("无法创建唯一下载目录")
+}
+
+fn safe_local_relative(raw: &[u8], encoding: crate::path_encoding::RemoteEncoding) -> PathBuf {
+    let mut result = PathBuf::new();
+    for segment in raw.split(|byte| *byte == b'/') {
+        if segment.is_empty() || segment == b"." || segment == b".." {
+            continue;
+        }
+        let (display, _) = encoding.decode(segment);
+        result.push(sanitize_windows_name(&display));
+    }
+    if result.as_os_str().is_empty() {
+        result.push("unnamed-file");
+    }
+    result
+}
+
+fn sanitize_windows_name(name: &str) -> String {
+    let mut value: String = name
+        .chars()
+        .map(|ch| {
+            if ch < ' ' || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    value = value.trim_end_matches([' ', '.']).to_owned();
+    if value.is_empty() {
+        value = "unnamed".into();
+    }
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or(&value)
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem[3..].parse::<u8>().is_ok());
+    if reserved {
+        value.insert(0, '_');
+    }
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::path_encoding::RemoteEncoding;
+
+    #[test]
+    fn sanitizes_windows_paths_without_losing_structure() {
+        let path = safe_local_relative(b"folder/CON/a:b?.txt", RemoteEncoding::Utf8);
+        assert_eq!(path, PathBuf::from("folder").join("_CON").join("a_b_.txt"));
+    }
+}

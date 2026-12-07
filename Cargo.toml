@@ -1,0 +1,63 @@
+[package]
+name = "sftp-change-tracker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Windows SFTP snapshot and change tracking utility"
+license = "MIT"
+
+[features]
+default = ["sftp"]
+sftp = ["dep:russh", "dep:russh-sftp"]
+ui-check = []
+
+[lib]
+name = "sftp_change_tracker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sftp-change-tracker"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+csv = "1.4"
+encoding_rs = "0.8.44"
+russh = { version = "0.66.1", optional = true, default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "hash-sha1",
+] }
+russh-sftp = { version = "4.0.0", optional = true, features = ["raw-string"] }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+toml = "0.9"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+

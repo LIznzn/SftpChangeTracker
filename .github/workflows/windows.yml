@@ -1,0 +1,48 @@
+name: windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Test core
+        run: cargo test --locked --lib
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build and package release
+        shell: pwsh
+        run: ./scripts/build-release.ps1 -SkipTests
+
+      - name: Upload portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: SftpChangeTracker-x64
+          path: |
+            dist/SftpChangeTracker-x64.zip
+            dist/SftpChangeTracker-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+
