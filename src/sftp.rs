@@ -197,7 +197,7 @@ pub async fn scan(
     let mut meta = Snapshot::new_meta(config, started, baseline_scan_id)?;
     let root = meta.remote_root_raw.clone();
     let connection = connect(config, prompt).await?;
-    let mut stack = vec![(root.clone(), None)];
+    let mut stack: Vec<(Vec<u8>, Option<Vec<DirEntry>>)> = vec![(root.clone(), None)];
     let mut files = Vec::new();
     let mut errors = Vec::new();
     let mut directories = 0usize;
