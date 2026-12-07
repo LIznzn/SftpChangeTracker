@@ -8,7 +8,13 @@ use std::{
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use russh::{client, keys::HashAlg};
-use russh_sftp::{client::SftpSession, protocol::SftpString};
+use russh_sftp::{
+    client::{
+        SftpSession,
+        fs::{DirEntry, Metadata},
+    },
+    protocol::SftpString,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -70,6 +76,12 @@ impl client::Handler for ClientHandler {
 struct Connection {
     _ssh: client::Handle<ClientHandler>,
     sftp: SftpSession,
+}
+
+enum ResolvedEntry {
+    Directory(Vec<DirEntry>),
+    File(Metadata),
+    Symlink,
 }
 
 async fn connect(config: &ConnectionConfig, prompt: HostKeyPrompt) -> Result<Connection> {
@@ -154,10 +166,22 @@ pub async fn test_connection(config: &ConnectionConfig, prompt: HostKeyPrompt) -
     let root = config.encoding.encode(&config.remote_root)?;
     let metadata = connection
         .sftp
-        .metadata(SftpString::from(root))
+        .metadata(SftpString::from(root.clone()))
         .await
         .with_context(|| format!("无法读取远程目录：{}", config.remote_root))?;
-    anyhow::ensure!(metadata.is_dir(), "配置的远程路径不是目录");
+    if !metadata.is_dir() {
+        anyhow::ensure!(metadata.file_type().is_other(), "配置的远程路径不是目录");
+        connection
+            .sftp
+            .read_dir(SftpString::from(root))
+            .await
+            .with_context(|| {
+                format!(
+                    "服务器未返回远程路径类型，且目录探测失败：{}",
+                    config.remote_root
+                )
+            })?;
+    }
     connection.sftp.close().await.ok();
     Ok(())
 }
@@ -173,13 +197,13 @@ pub async fn scan(
     let mut meta = Snapshot::new_meta(config, started, baseline_scan_id)?;
     let root = meta.remote_root_raw.clone();
     let connection = connect(config, prompt).await?;
-    let mut stack = vec![root.clone()];
+    let mut stack = vec![(root.clone(), None)];
     let mut files = Vec::new();
     let mut errors = Vec::new();
     let mut directories = 0usize;
     let mut skipped_symlinks = 0usize;
 
-    while let Some(directory) = stack.pop() {
+    while let Some((directory, prefetched_entries)) = stack.pop() {
         if cancel.is_cancelled() {
             bail!("扫描已取消");
         }
@@ -191,49 +215,64 @@ pub async fn scan(
             current_path: current_display.clone(),
         });
 
-        match connection
-            .sftp
-            .read_dir(SftpString::from(directory.clone()))
-            .await
-        {
-            Ok(entries) => {
-                for entry in entries {
-                    if cancel.is_cancelled() {
-                        bail!("扫描已取消");
-                    }
-                    let name = entry.file_name().into_bytes();
-                    let full = join_remote(&directory, &name);
-                    let file_type = entry.file_type();
-                    if file_type.is_dir() {
-                        stack.push(full);
-                    } else if file_type.is_file() {
-                        let relative = relative_path(&root, &full);
-                        let (display, display_decode_error) = config.encoding.decode(&relative);
-                        let metadata = entry.metadata();
-                        files.push(FileEntry {
-                            relative_path_display: display,
-                            relative_path_raw: relative,
-                            size: metadata.size,
-                            modified_unix: metadata.mtime,
-                            display_decode_error,
-                        });
-                    } else if file_type.is_symlink() {
-                        skipped_symlinks += 1;
-                    }
+        let entries = if let Some(entries) = prefetched_entries {
+            entries
+        } else {
+            match connection
+                .sftp
+                .read_dir(SftpString::from(directory.clone()))
+                .await
+            {
+                Ok(entries) => entries.collect(),
+                Err(error) => {
+                    let relative = relative_path(&root, &directory);
+                    let (display, _) = config.encoding.decode(&relative);
+                    errors.push(ScanError {
+                        path_display: if display.is_empty() {
+                            config.remote_root.clone()
+                        } else {
+                            display
+                        },
+                        path_raw: relative,
+                        message: error.to_string(),
+                    });
+                    continue;
                 }
             }
-            Err(error) => {
-                let relative = relative_path(&root, &directory);
-                let (display, _) = config.encoding.decode(&relative);
-                errors.push(ScanError {
-                    path_display: if display.is_empty() {
-                        config.remote_root.clone()
-                    } else {
-                        display
-                    },
-                    path_raw: relative,
-                    message: error.to_string(),
-                });
+        };
+
+        for entry in entries {
+            if cancel.is_cancelled() {
+                bail!("扫描已取消");
+            }
+            let name = entry.file_name().into_bytes();
+            let full = join_remote(&directory, &name);
+            let file_type = entry.file_type();
+            if file_type.is_dir() {
+                stack.push((full, None));
+            } else if file_type.is_file() {
+                push_file_entry(config, &root, &full, entry.metadata(), &mut files);
+            } else if file_type.is_symlink() {
+                skipped_symlinks += 1;
+            } else {
+                match resolve_unknown_entry(&connection.sftp, &full, entry.metadata()).await {
+                    Ok(ResolvedEntry::Directory(entries)) => {
+                        stack.push((full, Some(entries)));
+                    }
+                    Ok(ResolvedEntry::File(metadata)) => {
+                        push_file_entry(config, &root, &full, metadata, &mut files);
+                    }
+                    Ok(ResolvedEntry::Symlink) => skipped_symlinks += 1,
+                    Err(error) => {
+                        let relative = relative_path(&root, &full);
+                        let (display, _) = config.encoding.decode(&relative);
+                        errors.push(ScanError {
+                            path_display: display,
+                            path_raw: relative,
+                            message: format!("无法识别目录项类型：{error:#}"),
+                        });
+                    }
+                }
             }
         }
     }
@@ -252,6 +291,77 @@ pub async fn scan(
         errors,
         skipped_symlinks,
     })
+}
+
+fn push_file_entry(
+    config: &ConnectionConfig,
+    root: &[u8],
+    full: &[u8],
+    metadata: Metadata,
+    files: &mut Vec<FileEntry>,
+) {
+    let relative = relative_path(root, full);
+    let (display, display_decode_error) = config.encoding.decode(&relative);
+    files.push(FileEntry {
+        relative_path_display: display,
+        relative_path_raw: relative,
+        size: metadata.size,
+        modified_unix: metadata.mtime,
+        display_decode_error,
+    });
+}
+
+async fn resolve_unknown_entry(
+    sftp: &SftpSession,
+    full: &[u8],
+    listed_metadata: Metadata,
+) -> Result<ResolvedEntry> {
+    let metadata = sftp
+        .symlink_metadata(SftpString::from(full.to_vec()))
+        .await
+        .unwrap_or(listed_metadata);
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Ok(ResolvedEntry::Symlink);
+    }
+    if file_type.is_dir() {
+        let entries = sftp
+            .read_dir(SftpString::from(full.to_vec()))
+            .await
+            .context("已识别为目录，但无法读取")?
+            .collect();
+        return Ok(ResolvedEntry::Directory(entries));
+    }
+    if file_type.is_file() {
+        return Ok(ResolvedEntry::File(metadata));
+    }
+
+    if sftp
+        .read_link(SftpString::from(full.to_vec()))
+        .await
+        .is_ok()
+    {
+        return Ok(ResolvedEntry::Symlink);
+    }
+
+    let directory_error = match sftp.read_dir(SftpString::from(full.to_vec())).await {
+        Ok(entries) => return Ok(ResolvedEntry::Directory(entries.collect())),
+        Err(error) => error,
+    };
+
+    match sftp.open(SftpString::from(full.to_vec())).await {
+        Ok(file) => {
+            file.close().await.context("文件探测后关闭句柄失败")?;
+            let metadata = sftp
+                .metadata(SftpString::from(full.to_vec()))
+                .await
+                .unwrap_or(metadata);
+            Ok(ResolvedEntry::File(metadata))
+        }
+        Err(file_error) => bail!(
+            "服务器未返回 permissions 属性；目录探测失败：{directory_error}；文件探测失败：{file_error}"
+        ),
+    }
 }
 
 #[derive(Debug, Clone)]
