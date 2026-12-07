@@ -22,11 +22,14 @@
 ```text
 data/
   config.toml                 # 连接配置，密码按需求明文保存
+  logs/application.log        # 连接、扫描和下载失败的完整错误链
   snapshots/<scan-id>.csv     # 不可变扫描快照
   reports/<current>_vs_<base>.csv
 ```
 
 CSV 使用 UTF-8 BOM，便于 Windows Excel 直接打开。每份快照包含 `META`、`FILE` 和 `ERROR` 三类记录。
+
+连接失败时，错误窗口会显示完整的底层原因和针对性排查建议。按 `Ctrl+C` 可以复制整个错误窗口；相同内容也会追加到程序旁的 `data/logs/application.log`。
 
 ## Windows 构建
 

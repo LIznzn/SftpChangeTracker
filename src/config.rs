@@ -44,6 +44,10 @@ impl Default for ConnectionConfig {
 impl ConnectionConfig {
     pub fn validate(&self) -> Result<()> {
         anyhow::ensure!(!self.host.trim().is_empty(), "服务器地址不能为空");
+        anyhow::ensure!(
+            !self.host.trim().contains("://"),
+            "服务器地址只填写域名或IP，不要包含 sftp:// 或 ftp:// 前缀"
+        );
         anyhow::ensure!(self.port != 0, "端口必须在 1 到 65535 之间");
         anyhow::ensure!(!self.username.is_empty(), "用户名不能为空");
         anyhow::ensure!(!self.remote_root.is_empty(), "远程目录不能为空");

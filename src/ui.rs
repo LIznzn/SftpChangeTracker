@@ -1,6 +1,12 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use std::{ffi::c_void, fs, path::PathBuf, sync::Arc};
+use std::{
+    ffi::c_void,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, Utc};
@@ -595,15 +601,14 @@ impl AppState {
         self.set_busy(true, Some(CancellationToken::new()));
         set_text(self.status, "正在测试连接……");
         std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new();
-            let result = runtime.and_then(|runtime| {
-                runtime
-                    .block_on(sftp::test_connection(&cfg, host_key_prompt(hwnd_value)))
-                    .map_err(std::io::Error::other)
-            });
+            let result = tokio::runtime::Runtime::new()
+                .map_err(anyhow::Error::from)
+                .and_then(|runtime| {
+                    runtime.block_on(sftp::test_connection(&cfg, host_key_prompt(hwnd_value)))
+                });
             post_worker(
                 hwnd_value,
-                WorkerMessage::Test(result.map_err(|error| error.to_string())),
+                WorkerMessage::Test(result.map_err(|error| format_error_chain(&error))),
             );
         });
         Ok(())
@@ -636,7 +641,7 @@ impl AppState {
                     ))
                 })
                 .map(Box::new)
-                .map_err(|error| error.to_string());
+                .map_err(|error| format_error_chain(&error));
             post_worker(
                 hwnd_value,
                 WorkerMessage::Scan {
@@ -777,7 +782,7 @@ impl AppState {
                         progress_callback(hwnd_value),
                     ))
                 })
-                .map_err(|error| error.to_string());
+                .map_err(|error| format_error_chain(&error));
             post_worker(hwnd_value, WorkerMessage::Download(result));
         });
         Ok(())
@@ -893,6 +898,29 @@ impl AppState {
         )
         .ok();
     }
+
+    unsafe fn report_error(&self, operation: &str, details: &str) {
+        set_text(self.status, &format!("{operation}失败"));
+        let endpoint = format!(
+            "{}:{}",
+            self.app_config.connection.host.trim(),
+            self.app_config.connection.port
+        );
+        let log_note = match append_error_log(&self.data_dir, operation, &endpoint, details) {
+            Ok(path) => format!("详细日志：{}", path.display()),
+            Err(error) => format!("写入错误日志失败：{error:#}"),
+        };
+        let message = format!(
+            "{operation}失败。\n\n服务器：{endpoint}\n\n错误详情：\n{details}\n\n排查建议：\n{}\n\n{log_note}\n\n提示：按 Ctrl+C 可以复制本窗口的全部内容。",
+            diagnostic_hint(details)
+        );
+        message_box(
+            self.hwnd,
+            &message,
+            &format!("{operation}失败"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 fn row_from_diff(entry: &DiffEntry) -> UiRow {
@@ -953,7 +981,7 @@ unsafe extern "system" fn window_proc(
                 _ => Ok(()),
             };
             if let Err(error) = result {
-                show_error(hwnd, &error.to_string());
+                state.report_error("操作", &format_error_chain(&error));
             }
             LRESULT(0)
         }
@@ -976,7 +1004,7 @@ unsafe extern "system" fn window_proc(
                 if command.0 == ID_CONTEXT_DOWNLOAD as i32
                     && let Err(error) = state.start_download()
                 {
-                    show_error(hwnd, &error.to_string());
+                    state.report_error("下载", &format_error_chain(&error));
                 }
             }
             LRESULT(0)
@@ -989,71 +1017,79 @@ unsafe extern "system" fn window_proc(
         WM_APP_COMPLETE => {
             let worker = *Box::from_raw(lparam.0 as *mut WorkerMessage);
             state.set_busy(false, None);
-            let result = match worker {
-                WorkerMessage::Test(result) => result
-                    .map(|_| {
-                        set_text(state.status, "连接测试成功");
-                        message_box(
-                            hwnd,
-                            "SFTP连接和目录访问正常。",
-                            "测试成功",
-                            MB_OK | MB_ICONINFORMATION,
-                        );
-                    })
-                    .map_err(anyhow::Error::msg),
-                WorkerMessage::Scan { config, result } => result
-                    .map_err(anyhow::Error::msg)
-                    .and_then(|snapshot| state.finish_scan(config, *snapshot)),
-                WorkerMessage::Download(result) => result
-                    .map(|value| {
-                        set_text(
-                            state.status,
-                            &format!(
-                                "下载完成：成功 {}，失败 {}，目录 {}",
-                                value.succeeded,
-                                value.failures.len(),
-                                value.destination.display()
-                            ),
-                        );
-                        let detail = if value.failures.is_empty() {
-                            format!(
-                                "已下载 {} 个文件到：\n{}",
-                                value.succeeded,
-                                value.destination.display()
-                            )
-                        } else {
-                            let failures = value
-                                .failures
-                                .iter()
-                                .take(10)
-                                .map(|item| format!("{}：{}", item.display_path, item.message))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            format!(
-                                "成功 {}，失败 {}。\n目录：{}\n\n{}",
-                                value.succeeded,
-                                value.failures.len(),
-                                value.destination.display(),
-                                failures
-                            )
-                        };
-                        message_box(
-                            hwnd,
-                            &detail,
-                            "下载结果",
-                            MB_OK
-                                | if value.failures.is_empty() {
-                                    MB_ICONINFORMATION
-                                } else {
-                                    MB_ICONWARNING
-                                },
-                        );
-                    })
-                    .map_err(anyhow::Error::msg),
+            let (operation, result) = match worker {
+                WorkerMessage::Test(result) => {
+                    let result = result
+                        .map(|_| {
+                            set_text(state.status, "连接测试成功");
+                            message_box(
+                                hwnd,
+                                "SFTP连接和目录访问正常。",
+                                "测试成功",
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        })
+                        .map_err(anyhow::Error::msg);
+                    ("连接测试", result)
+                }
+                WorkerMessage::Scan { config, result } => {
+                    let result = result
+                        .map_err(anyhow::Error::msg)
+                        .and_then(|snapshot| state.finish_scan(config, *snapshot));
+                    ("扫描", result)
+                }
+                WorkerMessage::Download(result) => {
+                    let result = result
+                        .map(|value| {
+                            set_text(
+                                state.status,
+                                &format!(
+                                    "下载完成：成功 {}，失败 {}，目录 {}",
+                                    value.succeeded,
+                                    value.failures.len(),
+                                    value.destination.display()
+                                ),
+                            );
+                            let detail = if value.failures.is_empty() {
+                                format!(
+                                    "已下载 {} 个文件到：\n{}",
+                                    value.succeeded,
+                                    value.destination.display()
+                                )
+                            } else {
+                                let failures = value
+                                    .failures
+                                    .iter()
+                                    .take(10)
+                                    .map(|item| format!("{}：{}", item.display_path, item.message))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                format!(
+                                    "成功 {}，失败 {}。\n目录：{}\n\n{}",
+                                    value.succeeded,
+                                    value.failures.len(),
+                                    value.destination.display(),
+                                    failures
+                                )
+                            };
+                            message_box(
+                                hwnd,
+                                &detail,
+                                "下载结果",
+                                MB_OK
+                                    | if value.failures.is_empty() {
+                                        MB_ICONINFORMATION
+                                    } else {
+                                        MB_ICONWARNING
+                                    },
+                            );
+                        })
+                        .map_err(anyhow::Error::msg);
+                    ("下载", result)
+                }
             };
             if let Err(error) = result {
-                set_text(state.status, "操作失败");
-                show_error(hwnd, &error.to_string());
+                state.report_error(operation, &format_error_chain(&error));
             }
             LRESULT(0)
         }
@@ -1226,8 +1262,73 @@ unsafe fn message_box(
     )
 }
 
-unsafe fn show_error(hwnd: HWND, message: &str) {
-    message_box(hwnd, message, "错误", MB_OK | MB_ICONERROR);
+fn format_error_chain(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .enumerate()
+        .map(|(index, cause)| {
+            if index == 0 {
+                cause.to_string()
+            } else {
+                format!("原因 {index}：{cause}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn diagnostic_hint(details: &str) -> &'static str {
+    let lower = details.to_lowercase();
+    if lower.contains("timed out") || details.contains("超时") {
+        "检查服务器是否在线、防火墙是否放行该端口，以及公网/内网地址是否可达。"
+    } else if lower.contains("connection refused") || details.contains("连接被拒绝") {
+        "目标主机可达，但该端口没有SSH服务监听；检查端口号和服务器SSH服务。"
+    } else if lower.contains("dns")
+        || lower.contains("name or service not known")
+        || lower.contains("no such host")
+        || details.contains("找不到主机")
+    {
+        "检查服务器域名拼写和DNS；也可以临时改用服务器IP测试。"
+    } else if lower.contains("auth")
+        || lower.contains("password")
+        || details.contains("认证")
+        || details.contains("用户名或密码")
+    {
+        "检查用户名和密码，并确认服务器允许密码认证；只允许密钥登录的服务器暂不支持。"
+    } else if lower.contains("subsystem") || details.contains("SFTP子系统") {
+        "服务器接受了SSH连接，但没有启用SFTP子系统；请检查sshd_config中的Subsystem配置。"
+    } else if details.contains("远程目录") || lower.contains("no such file") {
+        "连接和认证可能已成功；检查远程目录是否存在、账号是否有权限，以及路径编码是否正确。"
+    } else {
+        "核对服务器地址、端口、用户名、密码和远程目录；日志中的最末层原因通常最关键。"
+    }
+}
+
+fn append_error_log(
+    data_dir: &Path,
+    operation: &str,
+    endpoint: &str,
+    details: &str,
+) -> Result<PathBuf> {
+    let log_dir = data_dir.join("logs");
+    fs::create_dir_all(&log_dir)
+        .with_context(|| format!("无法创建日志目录：{}", log_dir.display()))?;
+    let log_path = log_dir.join("application.log");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("无法打开日志文件：{}", log_path.display()))?;
+    writeln!(
+        file,
+        "[{}] {}失败，服务器 {}\n{}\n",
+        Local::now().format("%Y-%m-%d %H:%M:%S"),
+        operation,
+        endpoint,
+        details
+    )
+    .with_context(|| format!("无法写入日志文件：{}", log_path.display()))?;
+    Ok(log_path)
 }
 
 fn host_key_prompt(hwnd_value: isize) -> sftp::HostKeyPrompt {

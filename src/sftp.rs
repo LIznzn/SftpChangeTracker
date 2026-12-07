@@ -84,33 +84,47 @@ async fn connect(config: &ConnectionConfig, prompt: HostKeyPrompt) -> Result<Con
         accept_all: config.ignore_host_key,
         prompt,
     };
-    let mut ssh = client::connect(
-        Arc::new(ssh_config),
-        (config.host.trim(), config.port),
-        handler,
+    let mut ssh = tokio::time::timeout(
+        Duration::from_secs(30),
+        client::connect(
+            Arc::new(ssh_config),
+            (config.host.trim(), config.port),
+            handler,
+        ),
     )
     .await
+    .context("建立TCP/SSH连接超时（30秒）")?
     .with_context(|| format!("无法连接到 {}:{}", config.host.trim(), config.port))?;
 
-    let auth = ssh
-        .authenticate_password(config.username.clone(), config.password.clone())
-        .await
-        .context("密码认证失败")?;
+    let auth = tokio::time::timeout(
+        Duration::from_secs(30),
+        ssh.authenticate_password(config.username.clone(), config.password.clone()),
+    )
+    .await
+    .context("等待密码认证响应超时（30秒）")?
+    .context("密码认证请求失败")?;
     if !auth.success() {
         bail!("服务器拒绝了用户名或密码");
     }
 
-    let channel = ssh
-        .channel_open_session()
+    let channel = tokio::time::timeout(Duration::from_secs(30), ssh.channel_open_session())
         .await
+        .context("等待SSH会话响应超时（30秒）")?
         .context("无法打开SSH会话")?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .context("服务器拒绝SFTP子系统")?;
-    let sftp = SftpSession::new(channel.into_stream())
-        .await
-        .context("无法初始化SFTP会话")?;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        channel.request_subsystem(true, "sftp"),
+    )
+    .await
+    .context("等待SFTP子系统响应超时（30秒）")?
+    .context("服务器拒绝SFTP子系统")?;
+    let sftp = tokio::time::timeout(
+        Duration::from_secs(30),
+        SftpSession::new(channel.into_stream()),
+    )
+    .await
+    .context("初始化SFTP会话超时（30秒）")?
+    .context("无法初始化SFTP会话")?;
     sftp.set_timeout(30);
     Ok(Connection { _ssh: ssh, sftp })
 }
@@ -122,7 +136,7 @@ pub async fn test_connection(config: &ConnectionConfig, prompt: HostKeyPrompt) -
         .sftp
         .metadata(SftpString::from(root))
         .await
-        .context("无法读取远程目录")?;
+        .with_context(|| format!("无法读取远程目录：{}", config.remote_root))?;
     anyhow::ensure!(metadata.is_dir(), "配置的远程路径不是目录");
     connection.sftp.close().await.ok();
     Ok(())
