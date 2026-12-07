@@ -14,7 +14,11 @@ use tokio_util::sync::CancellationToken;
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, UpdateWindow},
+        Graphics::Gdi::{
+            CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW, DEFAULT_CHARSET,
+            DEFAULT_PITCH, DeleteObject, FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, HGDIOBJ,
+            OUT_DEFAULT_PRECIS, UpdateWindow,
+        },
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -25,13 +29,13 @@ use windows::{
         UI::{
             Controls::{
                 BST_CHECKED, BST_UNCHECKED, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
-                INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW,
-                LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
-                LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVNI_SELECTED,
-                LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
-                WC_LISTVIEWW,
+                INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_TEXT,
+                LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVIS_STATEIMAGEMASK, LVITEMW, LVM_DELETEALLITEMS,
+                LVM_GETITEMSTATE, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
+                LVM_SETITEMSTATE, LVM_SETITEMW, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER,
+                LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, WC_LISTVIEWW,
             },
-            Input::KeyboardAndMouse::EnableWindow,
+            Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, VK_CONTROL},
             Shell::{
                 FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileDialog, IFileOpenDialog,
                 SIGDN_FILESYSPATH,
@@ -48,8 +52,8 @@ use windows::{
                 SW_SHOW, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos,
                 SetWindowTextW, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
                 TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-                WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_NCCREATE, WM_SETFONT, WM_SIZE,
-                WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
+                WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_NCCREATE, WM_SETFONT,
+                WM_SIZE, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
                 WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
             },
         },
@@ -87,6 +91,9 @@ const ID_SEARCH: i32 = 115;
 const ID_DOWNLOAD: i32 = 116;
 const ID_LIST: i32 = 117;
 const ID_LEGACY_SSH: i32 = 118;
+const ID_SELECT_ALL: i32 = 119;
+const ID_INVERT_SELECTION: i32 = 120;
+const ID_CLEAR_SELECTION: i32 = 121;
 const ID_CONTEXT_DOWNLOAD: usize = 9000;
 const ID_CONTEXT_DOWNLOAD_I32: i32 = 9000;
 
@@ -98,6 +105,7 @@ struct BaselineChoice {
 
 #[derive(Clone)]
 struct UiRow {
+    checked: bool,
     status: Option<DiffStatus>,
     status_label: String,
     path_display: String,
@@ -117,8 +125,16 @@ enum WorkerMessage {
     Download(Result<DownloadResult, String>),
 }
 
+#[derive(Clone, Copy)]
+enum SelectionAction {
+    SelectAll,
+    Invert,
+    Clear,
+}
+
 struct AppState {
     hwnd: HWND,
+    font: HFONT,
     host: HWND,
     port: HWND,
     username: HWND,
@@ -135,6 +151,9 @@ struct AppState {
     delete_history_button: HWND,
     filter: HWND,
     search: HWND,
+    select_all_button: HWND,
+    invert_selection_button: HWND,
+    clear_selection_button: HWND,
     download_button: HWND,
     list: HWND,
     summary: HWND,
@@ -182,8 +201,8 @@ pub fn run() -> Result<()> {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1180,
-            820,
+            1280,
+            900,
             None,
             None,
             Some(instance),
@@ -205,6 +224,16 @@ pub fn run() -> Result<()> {
         let _ = UpdateWindow(hwnd);
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            if message.message == WM_KEYDOWN
+                && message.wParam.0 == b'A' as usize
+                && GetKeyState(VK_CONTROL.0 as i32) < 0
+            {
+                let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+                if !pointer.is_null() && GetFocus() == (*pointer).list {
+                    (*pointer).set_visible_checks(SelectionAction::SelectAll);
+                    continue;
+                }
+            }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -220,7 +249,23 @@ impl AppState {
         config_path: PathBuf,
         app_config: AppConfig,
     ) -> Result<Self> {
-        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let font = CreateFontW(
+            -19,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            w!("Microsoft YaHei UI"),
+        );
+        anyhow::ensure!(!font.0.is_null(), "无法创建界面字体");
         let label = |text: &str, x, y, width| {
             create_control(
                 hwnd,
@@ -231,7 +276,7 @@ impl AppState {
                 x,
                 y,
                 width,
-                22,
+                26,
                 0,
             )
         };
@@ -250,7 +295,7 @@ impl AppState {
                 x,
                 y,
                 width,
-                24,
+                30,
                 id,
             )
         };
@@ -264,31 +309,34 @@ impl AppState {
                 x,
                 y,
                 width,
-                27,
+                32,
                 id,
             )
         };
 
-        label("服务器", 12, 14, 52)?;
-        let host = edit(ID_HOST, 66, 10, 165, Default::default())?;
-        label("端口", 240, 14, 40)?;
-        let port = edit(ID_PORT, 280, 10, 62, Default::default())?;
-        label("用户名", 352, 14, 50)?;
-        let username = edit(ID_USER, 405, 10, 135, Default::default())?;
-        label("密码", 550, 14, 38)?;
-        let password = edit(ID_PASSWORD, 590, 10, 150, WINDOW_STYLE(ES_PASSWORD as u32))?;
-        label("远程目录", 12, 49, 58)?;
-        let remote_root = edit(ID_ROOT, 73, 45, 365, Default::default())?;
-        label("编码", 448, 49, 35)?;
+        let server_label = label("服务器", 16, 20, 76)?;
+        let host = edit(ID_HOST, 92, 16, 210, Default::default())?;
+        let port_label = label("端口", 316, 20, 48)?;
+        let port = edit(ID_PORT, 364, 16, 72, Default::default())?;
+        let user_label = label("用户名", 450, 20, 62)?;
+        let username = edit(ID_USER, 512, 16, 168, Default::default())?;
+        let password_label = label("密码", 694, 20, 52)?;
+        let password = edit(ID_PASSWORD, 746, 16, 210, WINDOW_STYLE(ES_PASSWORD as u32))?;
+        let save_button = button(ID_SAVE, "保存配置", 978, 15, 105)?;
+        let test_button = button(ID_TEST, "测试连接", 1095, 15, 105)?;
+
+        let remote_root_label = label("远程目录", 16, 61, 76)?;
+        let remote_root = edit(ID_ROOT, 92, 57, 420, Default::default())?;
+        let encoding_label = label("编码", 528, 61, 52)?;
         let encoding = create_control(
             hwnd,
             w!("COMBOBOX"),
             "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
             WINDOW_EX_STYLE::default(),
-            485,
-            45,
-            100,
+            580,
+            57,
+            105,
             200,
             ID_ENCODING,
         )?;
@@ -300,10 +348,10 @@ impl AppState {
             "忽略服务器证书校验（SSH主机密钥）",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
             WINDOW_EX_STYLE::default(),
-            598,
-            45,
-            255,
-            24,
+            710,
+            57,
+            275,
+            30,
             ID_IGNORE_KEY,
         )?;
         let legacy_ssh = create_control(
@@ -312,25 +360,23 @@ impl AppState {
             "兼容旧SSH弱算法（有安全风险）",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
             WINDOW_EX_STYLE::default(),
-            860,
-            45,
-            300,
-            24,
+            985,
+            57,
+            280,
+            30,
             ID_LEGACY_SSH,
         )?;
-        let save_button = button(ID_SAVE, "保存配置", 866, 10, 88)?;
-        let test_button = button(ID_TEST, "测试连接", 962, 10, 88)?;
 
-        label("对比基准", 12, 88, 58)?;
+        let baseline_label = label("对比基准", 16, 104, 76)?;
         let baseline = create_control(
             hwnd,
             w!("COMBOBOX"),
             "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
             WINDOW_EX_STYLE::default(),
-            73,
-            83,
-            420,
+            92,
+            100,
+            475,
             280,
             ID_BASELINE,
         )?;
@@ -340,24 +386,24 @@ impl AppState {
             "开始扫描",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
             WINDOW_EX_STYLE::default(),
-            505,
-            82,
-            95,
-            29,
+            584,
+            99,
+            100,
+            32,
             ID_SCAN,
         )?;
-        let cancel_button = button(ID_CANCEL, "取消", 608, 82, 70)?;
-        let delete_history_button = button(ID_DELETE_HISTORY, "删除所选记录", 686, 82, 112)?;
-        label("筛选", 812, 88, 35)?;
+        let cancel_button = button(ID_CANCEL, "取消", 696, 99, 76)?;
+        let delete_history_button = button(ID_DELETE_HISTORY, "删除所选记录", 784, 99, 132)?;
+        let filter_label = label("筛选", 930, 104, 48)?;
         let filter = create_control(
             hwnd,
             w!("COMBOBOX"),
             "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
             WINDOW_EX_STYLE::default(),
-            849,
-            83,
-            115,
+            978,
+            100,
+            105,
             220,
             ID_FILTER,
         )?;
@@ -365,19 +411,23 @@ impl AppState {
             combo_add(filter, value);
         }
         SendMessageW(filter, CB_SETCURSEL, Some(WPARAM(0)), None);
-        let search = edit(ID_SEARCH, 972, 83, 190, Default::default())?;
+        let search_label = label("路径搜索", 1098, 104, 76)?;
+        let search = edit(ID_SEARCH, 1174, 100, 90, Default::default())?;
 
-        let summary = label("尚未扫描", 12, 121, 780)?;
-        let download_button = button(ID_DOWNLOAD, "下载选中文件", 1018, 116, 144)?;
+        let summary = label("尚未扫描", 16, 151, 650)?;
+        let select_all_button = button(ID_SELECT_ALL, "全选", 690, 144, 82)?;
+        let invert_selection_button = button(ID_INVERT_SELECTION, "反选", 784, 144, 82)?;
+        let clear_selection_button = button(ID_CLEAR_SELECTION, "清空", 878, 144, 82)?;
+        let download_button = button(ID_DOWNLOAD, "下载勾选文件", 972, 144, 150)?;
         let list = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             WC_LISTVIEWW,
             PCWSTR::null(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(LVS_REPORT | LVS_SHOWSELALWAYS),
-            12,
-            148,
-            1150,
-            590,
+            16,
+            188,
+            1232,
+            635,
             Some(hwnd),
             Some(HMENU(ID_LIST as usize as *mut c_void)),
             None,
@@ -388,33 +438,45 @@ impl AppState {
             LVM_SETEXTENDEDLISTVIEWSTYLE,
             Some(WPARAM(0)),
             Some(LPARAM(
-                (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
+                (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_CHECKBOXES) as isize,
             )),
         );
-        add_list_column(list, 0, "状态", 90);
-        add_list_column(list, 1, "相对路径", 550);
-        add_list_column(list, 2, "大小（字节）", 115);
-        add_list_column(list, 3, "修改时间", 165);
-        add_list_column(list, 4, "备注", 210);
-        let status = label("就绪", 12, 750, 1120)?;
+        add_list_column(list, 0, "状态", 110);
+        add_list_column(list, 1, "相对路径", 590);
+        add_list_column(list, 2, "大小（字节）", 130);
+        add_list_column(list, 3, "修改时间", 185);
+        add_list_column(list, 4, "备注", 220);
+        let status = label("就绪", 16, 835, 1232)?;
 
         for control in [
+            server_label,
             host,
+            port_label,
             port,
+            user_label,
             username,
+            password_label,
             password,
+            remote_root_label,
             remote_root,
+            encoding_label,
             encoding,
             ignore_key,
             legacy_ssh,
             save_button,
             test_button,
+            baseline_label,
             baseline,
             scan_button,
             cancel_button,
             delete_history_button,
+            filter_label,
             filter,
+            search_label,
             search,
+            select_all_button,
+            invert_selection_button,
+            clear_selection_button,
             download_button,
             list,
             summary,
@@ -431,6 +493,7 @@ impl AppState {
 
         Ok(Self {
             hwnd,
+            font,
             host,
             port,
             username,
@@ -447,6 +510,9 @@ impl AppState {
             delete_history_button,
             filter,
             search,
+            select_all_button,
+            invert_selection_button,
+            clear_selection_button,
             download_button,
             list,
             summary,
@@ -614,6 +680,9 @@ impl AppState {
             self.scan_button,
             self.download_button,
             self.delete_history_button,
+            self.select_all_button,
+            self.invert_selection_button,
+            self.clear_selection_button,
         ] {
             let _ = EnableWindow(control, !busy);
         }
@@ -725,6 +794,7 @@ impl AppState {
                 .files
                 .iter()
                 .map(|file| UiRow {
+                    checked: false,
                     status: None,
                     status_label: "初始".into(),
                     path_display: file.relative_path_display.clone(),
@@ -762,30 +832,17 @@ impl AppState {
         if self.busy {
             return Ok(());
         }
-        let mut requests = Vec::new();
-        let mut item = -1i32;
-        loop {
-            item = SendMessageW(
-                self.list,
-                LVM_GETNEXTITEM,
-                Some(WPARAM(item as usize)),
-                Some(LPARAM(LVNI_SELECTED as isize)),
-            )
-            .0 as i32;
-            if item < 0 {
-                break;
-            }
-            if let Some(row_index) = self.visible_rows.get(item as usize) {
-                let row = &self.rows[*row_index];
-                if row.downloadable {
-                    requests.push(DownloadRequest {
-                        relative_path_raw: row.path_raw.clone(),
-                        display_path: row.path_display.clone(),
-                    });
-                }
-            }
-        }
-        anyhow::ensure!(!requests.is_empty(), "请选择至少一个当前仍存在的文件");
+        self.sync_visible_checks();
+        let requests = self
+            .rows
+            .iter()
+            .filter(|row| row.checked && row.downloadable)
+            .map(|row| DownloadRequest {
+                relative_path_raw: row.path_raw.clone(),
+                display_path: row.path_display.clone(),
+            })
+            .collect::<Vec<_>>();
+        anyhow::ensure!(!requests.is_empty(), "请勾选至少一个当前仍存在的文件");
         let root = pick_folder(self.hwnd)?.context("未选择下载目录")?;
         self.app_config.last_download_root = Some(root.clone());
         config::save(&self.config_path, &self.app_config)?;
@@ -856,6 +913,7 @@ impl AppState {
     }
 
     unsafe fn refresh_list(&mut self) {
+        self.sync_visible_checks();
         SendMessageW(self.list, LVM_DELETEALLITEMS, None, None);
         self.visible_rows.clear();
         let filter = combo_selection(self.filter);
@@ -895,7 +953,51 @@ impl AppState {
             set_list_item(self.list, visible, 3, &format_unix(row.modified_unix));
             set_list_item(self.list, visible, 4, &row.note);
             self.visible_rows.push(index);
+            set_list_item_checked(self.list, visible, row.checked && row.downloadable);
         }
+    }
+
+    unsafe fn sync_visible_checks(&mut self) {
+        for (visible_index, row_index) in self.visible_rows.iter().copied().enumerate() {
+            if let Some(row) = self.rows.get_mut(row_index) {
+                row.checked =
+                    row.downloadable && list_item_checked(self.list, visible_index as i32);
+            }
+        }
+    }
+
+    unsafe fn set_visible_checks(&mut self, action: SelectionAction) {
+        self.sync_visible_checks();
+        if matches!(action, SelectionAction::Clear) {
+            for row in &mut self.rows {
+                row.checked = false;
+            }
+            for visible_index in 0..self.visible_rows.len() {
+                set_list_item_checked(self.list, visible_index as i32, false);
+            }
+            set_text(self.status, "已清空全部勾选");
+            return;
+        }
+        for (visible_index, row_index) in self.visible_rows.iter().copied().enumerate() {
+            let Some(row) = self.rows.get_mut(row_index) else {
+                continue;
+            };
+            row.checked = row.downloadable
+                && match action {
+                    SelectionAction::SelectAll => true,
+                    SelectionAction::Invert => !row.checked,
+                    SelectionAction::Clear => unreachable!(),
+                };
+            set_list_item_checked(self.list, visible_index as i32, row.checked);
+        }
+        set_text(
+            self.status,
+            match action {
+                SelectionAction::SelectAll => "已全选当前结果中的可下载文件",
+                SelectionAction::Invert => "已反选当前结果中的可下载文件",
+                SelectionAction::Clear => unreachable!(),
+            },
+        );
     }
 
     unsafe fn resize(&self) {
@@ -908,20 +1010,20 @@ impl AppState {
         SetWindowPos(
             self.list,
             None,
-            12,
-            148,
-            width - 24,
-            height - 190,
+            16,
+            188,
+            width - 32,
+            height - 226,
             SWP_NOZORDER,
         )
         .ok();
         SetWindowPos(
             self.status,
             None,
-            12,
-            height - 32,
-            width - 24,
-            22,
+            16,
+            height - 26,
+            width - 32,
+            26,
             SWP_NOZORDER,
         )
         .ok();
@@ -951,8 +1053,19 @@ impl AppState {
     }
 }
 
+impl Drop for AppState {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.font.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.font.0));
+            }
+        }
+    }
+}
+
 fn row_from_diff(entry: &DiffEntry) -> UiRow {
     UiRow {
+        checked: false,
         status: Some(entry.status),
         status_label: entry.status.label().into(),
         path_display: entry.path_display.clone(),
@@ -996,6 +1109,18 @@ unsafe extern "system" fn window_proc(
                     Ok(())
                 }
                 (ID_DOWNLOAD, n) if n == BN_CLICKED => state.start_download(),
+                (ID_SELECT_ALL, n) if n == BN_CLICKED => {
+                    state.set_visible_checks(SelectionAction::SelectAll);
+                    Ok(())
+                }
+                (ID_INVERT_SELECTION, n) if n == BN_CLICKED => {
+                    state.set_visible_checks(SelectionAction::Invert);
+                    Ok(())
+                }
+                (ID_CLEAR_SELECTION, n) if n == BN_CLICKED => {
+                    state.set_visible_checks(SelectionAction::Clear);
+                    Ok(())
+                }
                 (ID_DELETE_HISTORY, n) if n == BN_CLICKED => state.delete_selected_history(),
                 (ID_LEGACY_SSH, n) if n == BN_CLICKED => {
                     if SendMessageW(state.legacy_ssh, BM_GETCHECK, None, None).0 as u32
@@ -1029,7 +1154,7 @@ unsafe extern "system" fn window_proc(
         WM_CONTEXTMENU => {
             if HWND(wparam.0 as *mut c_void) == state.list {
                 let menu = CreatePopupMenu().unwrap_or_default();
-                AppendMenuW(menu, MF_STRING, ID_CONTEXT_DOWNLOAD, w!("下载选中文件")).ok();
+                AppendMenuW(menu, MF_STRING, ID_CONTEXT_DOWNLOAD, w!("下载勾选文件")).ok();
                 let x = loword(lparam.0 as usize) as i16 as i32;
                 let y = hiword(lparam.0 as usize) as i16 as i32;
                 let command = TrackPopupMenu(
@@ -1246,6 +1371,31 @@ unsafe fn set_list_item(list: HWND, row: i32, column: i32, text: &str) {
         list,
         LVM_SETITEMW,
         None,
+        Some(LPARAM(&mut item as *mut _ as isize)),
+    );
+}
+
+unsafe fn list_item_checked(list: HWND, row: i32) -> bool {
+    let state = SendMessageW(
+        list,
+        LVM_GETITEMSTATE,
+        Some(WPARAM(row as usize)),
+        Some(LPARAM(LVIS_STATEIMAGEMASK.0 as isize)),
+    )
+    .0 as u32;
+    state & LVIS_STATEIMAGEMASK.0 == 2 << 12
+}
+
+unsafe fn set_list_item_checked(list: HWND, row: i32, checked: bool) {
+    let mut item = LVITEMW {
+        state: LIST_VIEW_ITEM_STATE_FLAGS((if checked { 2 } else { 1 }) << 12),
+        stateMask: LVIS_STATEIMAGEMASK,
+        ..Default::default()
+    };
+    SendMessageW(
+        list,
+        LVM_SETITEMSTATE,
+        Some(WPARAM(row as usize)),
         Some(LPARAM(&mut item as *mut _ as isize)),
     );
 }
